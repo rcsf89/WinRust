@@ -19,9 +19,19 @@ use windows_sys::Win32::System::{
 };
 
 const LVM_GETITEMCOUNT: u32 = 0x1004;
-const LVM_SETITEMPOSITION: u32 = 0x100F;
 const LVM_GETITEMPOSITION: u32 = 0x1010;
+const LVM_SETITEMPOSITION32: u32 = 0x1031;
 const LVM_SETWORKAREAS: u32 = 0x1041;
+const LV_MAX_WORKAREAS: usize = 16;
+const LV_TIMEOUT_MS: u32 = 250;
+
+/// Timeout-bounded cross-process message to Explorer's desktop `SysListView32`.
+/// Uses `SMTO_ABORTIFHUNG` (without `SMTO_BLOCK`) so incoming sent messages to our `Shell_TrayWnd` are still
+/// serviced while waiting and a busy/hung Explorer can never deadlock the bar (`AppHangXProcB1`).
+unsafe fn send_lv(lv: HWND, msg: u32, wp: usize, lp: isize) -> Option<usize> {
+    let mut res = 0usize;
+    (SendMessageTimeoutW(lv, msg, wp, lp, SMTO_ABORTIFHUNG, LV_TIMEOUT_MS, &mut res) != 0).then_some(res)
+}
 
 thread_local! {
     static LIST: Cell<HWND> = const { Cell::new(null_mut()) }; // Explorer's desktop icon list
@@ -82,24 +92,53 @@ unsafe fn is_explorer(hwnd: HWND) -> bool {
     ok && String::from_utf16_lossy(&buf[..n as usize]).to_lowercase().ends_with("explorer.exe")
 }
 
-/// The work area the desktop icon list should have: the one the bar reserves while a fixed bar stands on the top
-/// edge, the whole monitor otherwise (undoing our top-bar work area after the bar went to another edge or auto-hide
-/// was switched on).
+/// The work area the desktop icon list should have in screen coordinates: the one the bar reserves while a fixed bar
+/// stands on the top edge, the whole primary monitor otherwise (undoing our top-bar work area after the bar went to
+/// another edge or auto-hide was switched on).
 fn list_area(work: RECT, full: RECT, top_bar: bool) -> Option<RECT> {
-    // Explorer's grid uses primary-screen coordinates; ignore secondary and uninitialized areas.
     (full.left <= work.left && work.left < work.right && work.right <= full.right
         && full.top <= work.top && work.top < work.bottom && work.bottom <= full.bottom)
         .then_some(if top_bar { work } else { full })
 }
 
-/// Tells Explorer's desktop icon list the work area for the bar's current placement (see `list_area`). Icons that
-/// were already inside the work area keep their places; ones that were inside the strip are left in the slots the
-/// list picked inside the work area. Cached only after the list was really given the work area, so an empty list,
-/// a process that could not be opened or an allocation that failed is tried again on the next tick.
+/// Converts a screen-space rectangle into `SysListView32` client coordinates.
+/// On multi-monitor setups with a monitor above or to the left of the primary display, the desktop `SysListView32`
+/// spans the entire virtual screen so its `(0, 0)` sits at `(lv_origin.0, lv_origin.1)` (negative screen coords),
+/// NOT at `(0, 0)` of the primary monitor.
+fn to_list_rect(r: RECT, lv_origin: (i32, i32)) -> RECT {
+    RECT {
+        left: r.left - lv_origin.0,
+        top: r.top - lv_origin.1,
+        right: r.right - lv_origin.0,
+        bottom: r.bottom - lv_origin.1,
+    }
+}
+
+/// True when an icon at `SysListView32` client position `(x, y)` sits inside the top-bar strip that was just reserved
+/// (and therefore should stay in the new slot Explorer picked inside the work area instead of being put back under the bar).
+fn in_reserved_strip(x: i32, y: i32, strip_lv: Option<RECT>) -> bool {
+    strip_lv.is_some_and(|s| x >= s.left && x < s.right && y >= s.top && y < s.bottom)
+}
+
+unsafe extern "system" fn collect_other_monitors(mon: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> i32 {
+    let out = &mut *(lp as *mut Vec<RECT>);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) != 0 && (mi.dwFlags & 1) == 0 && out.len() < LV_MAX_WORKAREAS {
+        out.push(mi.rcWork);
+    }
+    1
+}
+
+/// Tells Explorer's desktop icon list the work area for the bar's current placement (see `list_area`). Icons outside the
+/// top bar's strip (including icons on secondary monitors) keep their places; ones that were inside the strip are left
+/// in the slots the list picked inside the work area. Cached only after the list was really given the work area, so an
+/// empty list, a process that could not be opened or an allocation that failed is tried again on the next tick.
 pub(super) unsafe fn apply(work: RECT) {
     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let full = RECT { left: 0, top: 0, right: cx, bottom: cy };
-    let Some(want) = list_area(work, full, at_top() && !i18n::style::autohide()) else { return };
+    let top_bar = at_top() && !i18n::style::autohide();
+    let Some(want) = list_area(work, full, top_bar) else { return };
     let lv = desktop_list();
     if lv.is_null() {
         return;
@@ -119,6 +158,11 @@ pub(super) unsafe fn apply(work: RECT) {
         DONE.set((lv, key));
         return;
     }
+    let mut lv_rc: RECT = zeroed();
+    if GetWindowRect(lv, &mut lv_rc) == 0 {
+        return;
+    }
+    let lv_origin = (lv_rc.left, lv_rc.top);
     let mut pid = 0u32;
     GetWindowThreadProcessId(lv, &mut pid);
     let h = OpenProcess(0x0008 | 0x0010 | 0x0020, 0, pid); // VM_OPERATION | VM_READ | VM_WRITE
@@ -130,27 +174,81 @@ pub(super) unsafe fn apply(work: RECT) {
         CloseHandle(h);
         return; // not cached: the next tick tries again
     }
-    let count = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0) as i32;
+    let Some(count_raw) = send_lv(lv, LVM_GETITEMCOUNT, 0, 0) else {
+        VirtualFreeEx(h, mem, 0, MEM_RELEASE);
+        CloseHandle(h);
+        return; // Explorer busy/hung: retry on next tick
+    };
+    let count = count_raw as i32;
     let mut before: Vec<(i32, i32)> = Vec::new();
     if count > 0 && count <= 4096 {
         before.reserve(count as usize);
+        let mut timeouts = 0u32;
         for i in 0..count {
             let mut pt: POINT = zeroed();
-            let ok = SendMessageW(lv, LVM_GETITEMPOSITION, i as usize, mem as isize) != 0 && ReadProcessMemory(h, mem, &mut pt as *mut _ as *mut _, size_of::<POINT>(), null_mut()) != 0;
-            before.push(if ok { (pt.x, pt.y) } else { (i32::MIN, i32::MIN) });
+            match send_lv(lv, LVM_GETITEMPOSITION, i as usize, mem as isize) {
+                Some(r) => {
+                    timeouts = 0;
+                    let ok = r != 0 && ReadProcessMemory(h, mem, &mut pt as *mut _ as *mut _, size_of::<POINT>(), null_mut()) != 0;
+                    before.push(if ok { (pt.x, pt.y) } else { (i32::MIN, i32::MIN) });
+                }
+                None => {
+                    timeouts += 1;
+                    if timeouts >= 3 {
+                        VirtualFreeEx(h, mem, 0, MEM_RELEASE);
+                        CloseHandle(h);
+                        return;
+                    }
+                    before.push((i32::MIN, i32::MIN));
+                }
+            }
         }
     }
-    let rc_buf = mem.cast::<u8>().add(256);
-    WriteProcessMemory(h, rc_buf as *mut core::ffi::c_void, &want as *const RECT as *const _, size_of::<RECT>(), null_mut());
-    // an empty list gets the work area too: the first icon created later then lands inside it
-    SendMessageW(lv, LVM_SETWORKAREAS, 1, rc_buf as isize);
-    // the list has re-laid its icons: put the ones that were already inside the work area back where they were
+    let set_ok = if whole_screen {
+        // Hand work-area ownership back to Explorer across all monitors.
+        send_lv(lv, LVM_SETWORKAREAS, 0, 0).is_some()
+    } else {
+        // Include secondary monitors' work areas too so icons placed on other monitors are never ejected onto primary.
+        let mut screen_areas = Vec::with_capacity(LV_MAX_WORKAREAS);
+        screen_areas.push(want);
+        EnumDisplayMonitors(null_mut(), null(), Some(collect_other_monitors), &mut screen_areas as *mut Vec<RECT> as isize);
+        let lv_areas: Vec<RECT> = screen_areas.into_iter().map(|r| to_list_rect(r, lv_origin)).collect();
+        let rc_buf = mem.cast::<u8>().add(256);
+        WriteProcessMemory(
+            h,
+            rc_buf as *mut core::ffi::c_void,
+            lv_areas.as_ptr() as *const _,
+            lv_areas.len() * size_of::<RECT>(),
+            null_mut(),
+        );
+        // an empty list gets the work area too: the first icon created later then lands inside it
+        send_lv(lv, LVM_SETWORKAREAS, lv_areas.len(), rc_buf as isize).is_some()
+    };
+    if !set_ok {
+        VirtualFreeEx(h, mem, 0, MEM_RELEASE);
+        CloseHandle(h);
+        return;
+    }
+    let strip_lv = (top_bar && want.top > full.top).then(|| {
+        to_list_rect(RECT { left: full.left, top: full.top, right: full.right, bottom: want.top }, lv_origin)
+    });
+    // the list has re-laid its icons: put every icon outside the reserved top strip back where it was
+    let mut timeouts = 0u32;
     for (i, &(x, y)) in before.iter().enumerate() {
-        if x == i32::MIN || x < want.left || y < want.top || x >= want.right || y >= want.bottom {
+        if x == i32::MIN || in_reserved_strip(x, y, strip_lv) {
             continue;
         }
-        let lp = ((x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16)) as isize;
-        SendMessageW(lv, LVM_SETITEMPOSITION, i, lp);
+        let pt = POINT { x, y };
+        if WriteProcessMemory(h, mem, &pt as *const POINT as *const _, size_of::<POINT>(), null_mut()) != 0 {
+            if send_lv(lv, LVM_SETITEMPOSITION32, i, mem as isize).is_none() {
+                timeouts += 1;
+                if timeouts >= 3 {
+                    break;
+                }
+            } else {
+                timeouts = 0;
+            }
+        }
     }
     VirtualFreeEx(h, mem, 0, MEM_RELEASE);
     CloseHandle(h);
@@ -186,5 +284,20 @@ mod tests {
         assert_eq!(t(list_area(bottom, full, false).unwrap()), t(full)); // bar on another edge: undo the top-bar area
         assert_eq!(t(list_area(left, full, false).unwrap()), t(full)); // side bar: same
         assert_eq!(t(list_area(full, full, false).unwrap()), t(full)); // auto-hide switched on: same
+    }
+
+    #[test]
+    fn converts_primary_work_area_to_listview_coords_with_monitor_above_or_left() {
+        // Secondary monitor above primary: SysListView32 origin is (0, -1440), so primary (0, 60..1440)
+        // must map to ListView (0, 1500..2880), NOT (0, 60..1440) which lands on the secondary monitor.
+        let top = RECT { left: 0, top: 60, right: 3440, bottom: 1440 };
+        assert_eq!(t(to_list_rect(top, (0, -1440))), (0, 1500, 3440, 2880));
+        // Secondary monitor on the left: SysListView32 origin is (-1920, 0).
+        assert_eq!(t(to_list_rect(top, (-1920, 0))), (1920, 60, 5360, 1440));
+        // Icons on the secondary monitor or below the top bar on primary are preserved; only the strip moves.
+        let strip = Some(to_list_rect(RECT { left: 0, top: 0, right: 3440, bottom: 60 }, (0, -1440)));
+        assert!(in_reserved_strip(100, 1460, strip)); // inside primary top strip (screen y = 20)
+        assert!(!in_reserved_strip(100, 1560, strip)); // primary below top bar (screen y = 120)
+        assert!(!in_reserved_strip(100, 100, strip)); // secondary monitor above (screen y = -1340)
     }
 }
