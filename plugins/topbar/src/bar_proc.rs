@@ -191,6 +191,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
         }
         WM_DESTROY => {
+            events::unhook_toast();
             lang::stop();
             drop_target::uninstall(hwnd);
             let mut ab: APPBARDATA = zeroed();

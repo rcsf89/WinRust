@@ -256,6 +256,7 @@ pub(super) fn run() {
         for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
+        events::init_toast_hook();
         i18n::shortcuts::reload();
         let legacy_shot = opt(Opt::ShotKey);
         if legacy_shot != 0 {

@@ -502,6 +502,15 @@ mod tray_cases {
     }
 
     #[test]
+    fn answers_get_state_with_always_on_top() {
+        let mut d = vec![0u8; 0x40];
+        d[0x28..0x2C].copy_from_slice(&ABM_GETSTATE.to_le_bytes());
+        d[0x38..0x3C].copy_from_slice(&1234u32.to_le_bytes());
+        let state = unsafe { appbar_answer(&d) } as u32;
+        assert_ne!(state & ABS_ALWAYSONTOP, 0);
+    }
+
+    #[test]
     fn delete_tab_hides_and_add_tab_brings_back() {
         let (a, b, gone) = (1 as HWND, 2 as HWND, 3 as HWND);
         let alive = |x: HWND| x != gone;

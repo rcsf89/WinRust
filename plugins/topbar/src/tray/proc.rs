@@ -36,23 +36,56 @@ pub(super) unsafe fn taskbar_strip() -> (u32, RECT) {
     }
 }
 
-/// Answers SHAppBarMessage(ABM_GETTASKBARPOS) when explorer's taskbar is not there (rs-shell). Apps that only add their
-/// tray icon when a taskbar exists (walk's NotifyIcon: Tailscale, #471) otherwise never call NIM_ADD. The reply goes into
-/// shell32's shared copy of the caller's APPBARDATA: uEdge at 0x0C, rc at 0x10. SHLockShared/SHUnlockShared map it.
+/// Cached `SHLockShared` / `SHUnlockShared` pointers from `shlwapi.dll` (avoids leaking a `LoadLibraryW` ref per call).
+fn shlwapi_shared() -> Option<(
+    unsafe extern "system" fn(HANDLE, u32) -> *mut core::ffi::c_void,
+    unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+)> {
+    use std::sync::OnceLock;
+    static FNS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let &(lock, unlock) = FNS
+        .get_or_init(|| unsafe {
+            let lib = LoadLibraryW(wide("shlwapi.dll").as_ptr());
+            if lib.is_null() {
+                return None;
+            }
+            let (Some(l), Some(u)) = (
+                GetProcAddress(lib, c"SHLockShared".as_ptr().cast()),
+                GetProcAddress(lib, c"SHUnlockShared".as_ptr().cast()),
+            ) else {
+                return None;
+            };
+            Some((l as usize, u as usize))
+        })
+        .as_ref()?;
+    unsafe { Some((std::mem::transmute(lock), std::mem::transmute(unlock))) }
+}
+
+/// Answers `SHAppBarMessage` queries (`ABM_GETSTATE`, `ABM_GETTASKBARPOS`, `ABM_GETAUTOHIDEBAR[EX]`) on behalf of
+/// our bar. Apps that check taskbar state/bounds before placing notifications or adding tray icons (Tailscale, #471)
+/// otherwise saw state `0` or Explorer's hidden auto-hide taskbar.
 pub(super) unsafe fn appbar_answer(d: &[u8]) -> LRESULT {
     let Some((msg, h, pid)) = appbar_request(d) else { return 0 };
+    if msg == ABM_GETSTATE {
+        let mut state = ABS_ALWAYSONTOP;
+        if i18n::style::autohide() {
+            state |= ABS_AUTOHIDE;
+        }
+        return state as LRESULT;
+    }
+    if msg == ABM_GETAUTOHIDEBAR || msg == ABM_GETAUTOHIDEBAREX {
+        if i18n::style::autohide() && d.len() >= 0x10 {
+            let req_edge = u32::from_le_bytes(d[0x0C..0x10].try_into().unwrap());
+            if req_edge == taskbar_strip().0 {
+                return HOST.get() as LRESULT;
+            }
+        }
+        return 0;
+    }
     if msg != ABM_GETTASKBARPOS || h == 0 || pid == 0 {
         return 0;
     }
-    let lib = LoadLibraryW(wide("shlwapi.dll").as_ptr());
-    if lib.is_null() {
-        return 0;
-    }
-    let (Some(lock), Some(unlock)) = (GetProcAddress(lib, c"SHLockShared".as_ptr().cast()), GetProcAddress(lib, c"SHUnlockShared".as_ptr().cast())) else {
-        return 0;
-    };
-    let lock: unsafe extern "system" fn(HANDLE, u32) -> *mut core::ffi::c_void = std::mem::transmute(lock);
-    let unlock: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32 = std::mem::transmute(unlock);
+    let Some((lock, unlock)) = shlwapi_shared() else { return 0 };
     let p = lock(h as HANDLE, pid);
     if p.is_null() {
         return 0;
@@ -209,9 +242,17 @@ pub(super) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 return r;
             }
         }
-        // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
-        // with a timeout: a hung explorer must not freeze the bar. Without explorer's taskbar (rs-shell), answer the bar position
-        // ourselves: nobody else does.
+        // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd".
+        // For external apps asking about the taskbar's state or bounds (ABM_GETSTATE / ABM_GETTASKBARPOS), answer with
+        // our own bar even if Explorer's hidden taskbar exists in the background (which we forced to ABS_AUTOHIDE).
+        if c.dw == 0 && c.cb >= 0x34 && !c.p.is_null() {
+            let slice = std::slice::from_raw_parts(c.p, c.cb as usize);
+            if let Some((ab_msg, _, caller_pid)) = appbar_request(slice) {
+                if matches!(ab_msg, ABM_GETSTATE | ABM_GETTASKBARPOS) && caller_pid != std::process::id() {
+                    return appbar_answer(slice);
+                }
+            }
+        }
         let other = find_other("Shell_TrayWnd");
         if !other.is_null() {
             let mut r = 0usize;
